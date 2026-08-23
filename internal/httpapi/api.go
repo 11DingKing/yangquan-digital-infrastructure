@@ -81,7 +81,12 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "unauthorized", domain.ErrForbidden)
 		return
 	}
-	a.Auth.Logout(r.Context(), s)
+	// Only report success after the revocation has taken effect. A failed or
+	// interrupted logout must not return 204: the client retries after recovery.
+	if e := a.Auth.Logout(r.Context(), s); e != nil {
+		writeErr(w, status(e), code(e), e)
+		return
+	}
 	write(w, 204, nil)
 }
 func (a *App) assets(w http.ResponseWriter, r *http.Request) {

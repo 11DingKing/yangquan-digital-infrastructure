@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"github.com/11DingKing/yangquan-digital-infrastructure/internal/domain"
 	"github.com/11DingKing/yangquan-digital-infrastructure/internal/storage"
 	"path/filepath"
@@ -42,6 +43,34 @@ func TestUsersAndSessions(t *testing.T) {
 	}
 	if _, e = (Sessions{db}).Find(ctx, "h"); e != nil {
 		t.Fatal(e)
+	}
+}
+func TestSessionRevokeSemantics(t *testing.T) {
+	ctx, db := fixture(t)
+	defer db.Close()
+	if e := (Users{db}).Create(ctx, domain.User{ID: "u", OrganizationID: "o", Email: "operator@yangquan", PasswordHash: "pw", Role: domain.RoleOperator, Active: true, CreatedAt: time.Now()}); e != nil {
+		t.Fatal(e)
+	}
+	sess := domain.Session{ID: "s", UserID: "u", TokenHash: "h", ExpiresAt: ptrTime(time.Now().Add(time.Hour))}
+	if e := (Sessions{db}).Save(ctx, sess); e != nil {
+		t.Fatal(e)
+	}
+	// Revocation must succeed synchronously and the token must be unusable.
+	if e := (Sessions{db}).Revoke(ctx, sess.ID); e != nil {
+		t.Fatalf("revoke: %v", e)
+	}
+	got, e := (Sessions{db}).Find(ctx, "h")
+	if e != nil || got.RevokedAt == nil {
+		t.Fatalf("revoked session still usable: %+v %v", got, e)
+	}
+	// Retrying on an already-revoked session is idempotent: the credential
+	// remains invalid, so a client recovering from a network blip may safely retry.
+	if e := (Sessions{db}).Revoke(ctx, sess.ID); e != nil {
+		t.Fatalf("idempotent revoke: %v", e)
+	}
+	// A missing session must surface not-found, never a silent success.
+	if e := (Sessions{db}).Revoke(ctx, "nope"); !errors.Is(e, domain.ErrNotFound) {
+		t.Fatalf("missing session revoke want ErrNotFound, got %v", e)
 	}
 }
 func ptrTime(t time.Time) *time.Time { return &t }
