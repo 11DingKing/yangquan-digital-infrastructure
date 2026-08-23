@@ -87,6 +87,17 @@ func (e *Engine) Compare(ctx context.Context, id string, expected, actual []Reco
 	e.mu.Lock()
 	e.reports[id] = cloneReport(provisional)
 	e.mu.Unlock()
+	// Roll back the reservation if the scan never commits (e.g. cancelled),
+	// so an unfinished report stays invisible and the id can be reused.
+	var committed bool
+	defer func() {
+		if committed {
+			return
+		}
+		e.mu.Lock()
+		delete(e.reports, id)
+		e.mu.Unlock()
+	}()
 	for key := range keys {
 		if err := ctx.Err(); err != nil {
 			return Report{}, err
@@ -123,6 +134,7 @@ func (e *Engine) Compare(ctx context.Context, id string, expected, actual []Reco
 	e.mu.Lock()
 	e.reports[id] = cloneReport(report)
 	e.mu.Unlock()
+	committed = true
 	return report, nil
 }
 func (e *Engine) Get(id string) (Report, bool) {
