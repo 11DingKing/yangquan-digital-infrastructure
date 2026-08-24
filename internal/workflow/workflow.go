@@ -83,14 +83,10 @@ func (e *Engine) Execute(ctx context.Context, id string, steps []Step) error {
 	completed := []Step{}
 	for index, step := range steps {
 		if err := ctx.Err(); err != nil {
-			e.fail(id, err)
-			e.compensate(ctx, completed)
-			return err
+			return e.failHandoff(ctx, id, err, completed)
 		}
 		if step.Run == nil {
-			e.fail(id, errors.New("step has no action"))
-			e.compensate(ctx, completed)
-			return errors.New("step has no action")
+			return e.failHandoff(ctx, id, errors.New("step has no action"), completed)
 		}
 		e.mu.Lock()
 		r = e.runs[id]
@@ -98,13 +94,7 @@ func (e *Engine) Execute(ctx context.Context, id string, steps []Step) error {
 		e.runs[id] = r
 		e.mu.Unlock()
 		if err := step.Run(ctx); err != nil {
-			e.fail(id, err)
-			if e.compensationQueue == nil {
-				e.compensate(ctx, completed)
-			} else if handoffErr := e.compensationQueue.AddBatch(compensationActions(id, completed)); handoffErr != nil {
-				return fmt.Errorf("handoff compensations: %w", handoffErr)
-			}
-			return err
+			return e.failHandoff(ctx, id, err, completed)
 		}
 		completed = append(completed, step)
 	}
@@ -118,6 +108,35 @@ func (e *Engine) Execute(ctx context.Context, id string, steps []Step) error {
 	return nil
 }
 
+// failHandoff transitions a failed run to the terminal Failed state only once
+// the compensations for every step completed so far have been reliably handed
+// off. When a compensation queue is configured the all-or-nothing batch must
+// succeed before the run becomes terminal; if the handoff fails the run stays
+// Running with the step error recorded so it can be resumed and the handoff
+// retried, and no partial batch is left behind. Without a queue the inline
+// compensators run immediately. The run never reaches Succeeded on this path,
+// so a successful workflow never produces compensations.
+func (e *Engine) failHandoff(ctx context.Context, id string, stepErr error, completed []Step) error {
+	actions := compensationActions(id, completed)
+	if e.compensationQueue == nil {
+		e.fail(id, stepErr)
+		e.compensate(ctx, completed)
+		return stepErr
+	}
+	if handoffErr := e.compensationQueue.AddBatch(actions); handoffErr != nil {
+		// Handoff not yet reliable: keep the run resumable and surface the
+		// handoff failure. AddBatch is atomic, so nothing partial was left.
+		e.mu.Lock()
+		r := e.runs[id]
+		r.Err = stepErr
+		e.runs[id] = r
+		e.mu.Unlock()
+		return fmt.Errorf("handoff compensations: %w", handoffErr)
+	}
+	e.fail(id, stepErr)
+	return stepErr
+}
+
 func (e *Engine) RetryCompensationHandoff(id string, actions []compensation.Action) error {
 	e.mu.Lock()
 	r, ok := e.runs[id]
@@ -125,13 +144,19 @@ func (e *Engine) RetryCompensationHandoff(id string, actions []compensation.Acti
 	if !ok {
 		return errors.New("run missing")
 	}
-	if r.Status != Running || r.Err == nil {
+	if r.Err == nil {
+		return fmt.Errorf("run is %s", r.Status)
+	}
+	// A run whose handoff already succeeded reached Failed; only a run left
+	// Running while awaiting a reliable handoff may be resumed here.
+	if r.Status != Running {
 		return fmt.Errorf("run is %s", r.Status)
 	}
 	if e.compensationQueue == nil {
 		return errors.New("compensation queue missing")
 	}
 	if err := e.compensationQueue.AddBatch(actions); err != nil {
+		// Still not reliable: stay resumable, leave no partial batch.
 		return fmt.Errorf("handoff compensations: %w", err)
 	}
 	e.fail(id, r.Err)

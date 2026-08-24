@@ -56,11 +56,36 @@ func (q *Queue) Add(a Action) error {
 }
 
 // AddBatch hands a workflow's completed-step compensations to the queue.
+// It is all-or-nothing: either every action is durably registered, or the
+// queue is left untouched and an error is returned, so a partial batch can
+// never leak to the compensation worker.
 func (q *Queue) AddBatch(actions []Action) error {
-	for _, action := range actions {
-		if err := q.Add(action); err != nil {
-			return fmt.Errorf("add compensation %s: %w", action.ID, err)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(actions) == 0 {
+		return nil
+	}
+	now := q.clock().UTC()
+	pending := make([]Action, 0, len(actions))
+	for _, a := range actions {
+		if a.ID == "" || a.WorkflowID == "" || a.Name == "" {
+			return fmt.Errorf("add compensation %s: compensation fields required", a.ID)
 		}
+		if _, ok := q.actions[a.ID]; ok {
+			return fmt.Errorf("add compensation %s: compensation exists", a.ID)
+		}
+		if a.MaxAttempts <= 0 {
+			a.MaxAttempts = 5
+		}
+		a.State = Pending
+		a.Version = 1
+		a.AvailableAt = now
+		a.CreatedAt = now
+		a.UpdatedAt = now
+		pending = append(pending, a)
+	}
+	for _, a := range pending {
+		q.actions[a.ID] = a
 	}
 	return nil
 }
