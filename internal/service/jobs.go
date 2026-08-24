@@ -27,18 +27,20 @@ func (s Jobs) Plan(ctx context.Context, org, actor, assetID, poolID, key string,
 	if key == "" {
 		return domain.AIJob{}, fmt.Errorf("%w: idempotency key", domain.ErrInvalid)
 	}
-	operationCtx := context.WithoutCancel(ctx)
-	if old, e := s.Jobs.ByKey(operationCtx, org, key); e == nil {
+	if e := ctx.Err(); e != nil {
+		return domain.AIJob{}, e
+	}
+	if old, e := s.Jobs.ByKey(ctx, org, key); e == nil {
 		return old, nil
 	}
-	asset, e := s.Assets.Get(operationCtx, assetID)
+	asset, e := s.Assets.Get(ctx, assetID)
 	if e != nil {
 		return domain.AIJob{}, e
 	}
 	if asset.OrganizationID != org || asset.State != domain.AssetPublished {
 		return domain.AIJob{}, fmt.Errorf("%w: asset not publishable", domain.ErrConflict)
 	}
-	tx, e := s.DB.BeginTx(operationCtx, nil)
+	tx, e := s.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return domain.AIJob{}, e
 	}
@@ -47,18 +49,21 @@ func (s Jobs) Plan(ctx context.Context, org, actor, assetID, poolID, key string,
 			_ = tx.Rollback()
 		}
 	}()
-	if _, e = s.Pools.Reserve(operationCtx, tx, poolID, units); e != nil {
+	if _, e = s.Pools.Reserve(ctx, tx, poolID, units); e != nil {
 		return domain.AIJob{}, e
 	}
 	j := domain.AIJob{ID: uuid.NewString(), OrganizationID: org, AssetID: assetID, PoolID: poolID, IdempotencyKey: key, State: domain.JobReserved, RequestedUnits: units, Version: 1, CreatedAt: time.Now().UTC()}
-	if e = s.Jobs.CreateTx(operationCtx, tx, j); e != nil {
+	if e = s.Jobs.CreateTx(ctx, tx, j); e != nil {
 		return domain.AIJob{}, e
 	}
 	payload, _ := json.Marshal(map[string]string{"job_id": j.ID})
 	if e = s.Outbox.Enqueue(ctx, tx, "job.dispatch", j.ID, string(payload)); e != nil {
 		return domain.AIJob{}, e
 	}
-	if e = s.Audit.Add(operationCtx, tx, actor, "ai_job", j.ID, "plan", "accepted", requestID(ctx)); e != nil {
+	if e = s.Audit.Add(ctx, tx, actor, "ai_job", j.ID, "plan", "accepted", requestID(ctx)); e != nil {
+		return domain.AIJob{}, e
+	}
+	if e = ctx.Err(); e != nil {
 		return domain.AIJob{}, e
 	}
 	if e = tx.Commit(); e != nil {
